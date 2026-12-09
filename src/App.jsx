@@ -80,6 +80,58 @@ function landBits() {
 }
 function inr(n) { return n == null ? "—" : "₹" + Number(n).toLocaleString("en-IN"); }
 
+const up = (s) => String(s || "").trim().toUpperCase();
+const cityOf = (c) => ALL_AIRPORTS[c]?.name || c;
+function mins(s) {
+  if (!s) return null;
+  const h = /(\d+)\s*h/i.exec(String(s)), m = /(\d+)\s*m/i.exec(String(s));
+  const v = (h ? +h[1] * 60 : 0) + (m ? +m[1] : 0);
+  return v > 0 ? v : null;
+}
+const fmtMins = (n) => `${Math.floor(n / 60)}h ${String(n % 60).padStart(2, "0")}m`;
+
+// Turn the model's JSON into a clean, safe structure (never trust shape or airport codes).
+function normalizeResult(raw) {
+  const from = up(raw.from), to = up(raw.to);
+  if (!ALL_AIRPORTS[from] || !ALL_AIRPORTS[to]) throw new Error(`Unknown airport code (${from} → ${to}).`);
+  const options = (Array.isArray(raw.options) ? raw.options : []).map((o) => {
+    let segments = (Array.isArray(o.segments) ? o.segments : []).map((s) => ({
+      from: up(s.from), to: up(s.to),
+      airline: s.airline || null, flight: s.flight || null,
+      dep: s.dep || null, arr: s.arr || null, duration: s.duration || null,
+    })).filter((s) => ALL_AIRPORTS[s.from] && ALL_AIRPORTS[s.to]);
+    if (!segments.length) segments = [{ from, to, airline: o.airline || null, flight: null, dep: null, arr: null, duration: o.total_duration || null }];
+    const lay = Array.isArray(o.layovers) ? o.layovers : [];
+    const layovers = segments.slice(0, -1).map((s, i) => {
+      const l = lay.find((x) => up(x.at) === s.to) || lay[i];
+      return { at: s.to, duration: l?.duration || null };
+    });
+    let totalMins = mins(o.total_duration);
+    if (!totalMins) {
+      const parts = [...segments.map((s) => s.duration), ...layovers.map((l) => l.duration)].map(mins);
+      if (parts.every((p) => p != null)) totalMins = parts.reduce((a, b) => a + b, 0);
+    }
+    return {
+      kind: segments.length > 1 ? "connecting" : "direct",
+      airline: o.airline || [...new Set(segments.map((s) => s.airline).filter(Boolean))].join(" + ") || "—",
+      platform: o.platform || null,
+      price: Number(o.price_inr),
+      totalMins,
+      totalDuration: o.total_duration || (totalMins ? fmtMins(totalMins) : null),
+      ticket: o.ticket === "separate" ? "separate" : "single",
+      note: o.note || null,
+      segments, layovers,
+      codes: [segments[0].from, ...segments.map((s) => s.to)],
+    };
+  }).filter((o) => Number.isFinite(o.price) && o.price > 0).sort((a, b) => a.price - b.price);
+  if (!options.length) throw new Error("No fares found for that route.");
+  return {
+    from, to, date: raw.date || null,
+    via: (Array.isArray(raw.via) ? raw.via : []).map(up).filter((c) => ALL_AIRPORTS[c]),
+    options, weather: raw.weather || null, insight: raw.insight || null,
+  };
+}
+
 const LOADING_LINES = ["Reading command…", "Searching booking platforms…", "Checking route weather…", "Plotting the route…"];
 
 export default function GlobeFlightFinder() {
@@ -90,6 +142,11 @@ export default function GlobeFlightFinder() {
   const [loadLine, setLoadLine] = useState(0);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
+  const [selected, setSelected] = useState(0);
+  const resultsRef = useRef(null);
+  useEffect(() => {
+    if (result) setTimeout(() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 150);
+  }, [result]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -323,22 +380,27 @@ export default function GlobeFlightFinder() {
     };
   }, []);
 
-  function drawRoute(fromCode, toCode) {
+  function drawRoute(codes) {
     const { world, routeGroup, aimOrbit } = sceneRef.current;
-    const a = ALL_AIRPORTS[fromCode], b = ALL_AIRPORTS[toCode];
-    if (!a || !b || !routeGroup) return;
+    const path = (codes || []).filter((c) => ALL_AIRPORTS[c]);
+    if (path.length < 2 || !routeGroup) return;
     while (routeGroup.children.length) {
       const o = routeGroup.children[0];
       routeGroup.remove(o);
       o.geometry?.dispose();
       if (o.material) { o.material.map?.dispose(); o.material.dispose(); }
     }
-    const pts = arcPoints(a, b, 0.3, 128);
-    routeGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
-      new THREE.LineBasicMaterial({ color: 0xf5b43c })));
-    routeGroup.add(new THREE.Line(
-      new THREE.BufferGeometry().setFromPoints(pts.map((p) => p.clone().multiplyScalar(1.002))),
-      new THREE.LineBasicMaterial({ color: 0xffe9b0, transparent: true, opacity: 0.35 })));
+    // one arc per leg; legs join at the layover airport, so the plane flies the whole trip
+    let pts = [];
+    for (let i = 0; i < path.length - 1; i++) {
+      const leg = arcPoints(ALL_AIRPORTS[path[i]], ALL_AIRPORTS[path[i + 1]], 0.3, 128);
+      routeGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(leg),
+        new THREE.LineBasicMaterial({ color: 0xf5b43c })));
+      routeGroup.add(new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(leg.map((p) => p.clone().multiplyScalar(1.002))),
+        new THREE.LineBasicMaterial({ color: 0xffe9b0, transparent: true, opacity: 0.35 })));
+      pts = pts.concat(leg);
+    }
 
     const addLabel = (code) => {
       const airport = ALL_AIRPORTS[code];
@@ -352,22 +414,22 @@ export default function GlobeFlightFinder() {
       routeGroup.add(spr);
     };
 
-    const mk = (code, col) => {
+    const mk = (code, col, size = 0.02) => {
       const ap = ALL_AIRPORTS[code];
-      const m = new THREE.Mesh(new THREE.SphereGeometry(0.02, 12, 12), new THREE.MeshBasicMaterial({ color: col }));
+      const m = new THREE.Mesh(new THREE.SphereGeometry(size, 12, 12), new THREE.MeshBasicMaterial({ color: col }));
       m.position.copy(llToVec(ap.lat, ap.lon, R + 0.006));
       routeGroup.add(m); return m;
     };
-    mk(fromCode, 0x4ade80);
-    addLabel(fromCode);
-    const pulse = mk(toCode, 0xf5b43c);
-    addLabel(toCode);
+    mk(path[0], 0x4ade80);                                        // origin: green
+    path.slice(1, -1).forEach((c) => mk(c, 0x7fb6ff, 0.016));     // layovers: blue
+    const pulse = mk(path[path.length - 1], 0xf5b43c);            // destination: pulsing amber
+    path.forEach(addLabel);
     pulse.material.transparent = true;
     const dot = new THREE.Mesh(new THREE.SphereGeometry(0.017, 10, 10), new THREE.MeshBasicMaterial({ color: 0xffffff }));
     routeGroup.add(dot);
     sceneRef.current.routePlane = { pts, dot, t: 0, pulse };
-    // swing the camera to face the route midpoint (accounting for Earth's spin)
-    const mid = pts[(pts.length / 2) | 0].clone()
+    // swing the camera to face the middle of the whole trip (accounting for Earth's spin)
+    const mid = path.reduce((acc, c) => acc.add(llToVec(ALL_AIRPORTS[c].lat, ALL_AIRPORTS[c].lon).normalize()), new THREE.Vector3())
       .applyAxisAngle(new THREE.Vector3(0, 1, 0), world.rotation.y).normalize();
     if (aimOrbit) aimOrbit(Math.atan2(mid.x, mid.z), Math.asin(mid.y) * 0.85);
   }
@@ -379,10 +441,16 @@ export default function GlobeFlightFinder() {
     return () => clearInterval(iv);
   }, [loading]);
 
+  function selectOption(i, list) {
+    setSelected(i);
+    const o = (list || result?.options)?.[i];
+    if (o) drawRoute(o.codes);
+  }
+
   async function runSearch(text) {
     const command = (text ?? cmd).trim();
     if (!command || loading) return;
-    setLoading(true); setError(null); setResult(null);
+    setLoading(true); setError(null); setResult(null); setSelected(0);
     try {
       const res = await fetch("/api/search", {
         method: "POST",
@@ -394,29 +462,94 @@ export default function GlobeFlightFinder() {
       if (!res.ok || !data?.result) {
         throw new Error(data?.error || (res.status === 504 ? "Search timed out" : `Server error ${res.status}`));
       }
-      const parsed = data.result;
-      parsed.from = String(parsed.from || "").toUpperCase();
-      parsed.to = String(parsed.to || "").toUpperCase();
-      parsed.flights = (parsed.flights || [])
-        .map((f) => ({ ...f, price_inr: Number(f.price_inr) }))
-        .filter((f) => Number.isFinite(f.price_inr) && f.price_inr > 0)
-        .sort((x, y) => x.price_inr - y.price_inr);
-      if (!parsed.flights.length) throw new Error("No fares found for that route.");
-      if (!ALL_AIRPORTS[parsed.from] || !ALL_AIRPORTS[parsed.to]) throw new Error(`Unknown airport code (${parsed.from} → ${parsed.to}).`);
+      const parsed = normalizeResult(data.result);
       setResult(parsed);
-      drawRoute(parsed.from, parsed.to);
+      drawRoute(parsed.options[0].codes);
     } catch (e) {
       console.error(e);
       setError(`Couldn't plot that one: ${e.message}. Try the airport city name, e.g. 'Indore to Hong Kong cheapest'.`);
     } finally { setLoading(false); }
   }
 
-  const cheapest = result?.flights?.[0];
+  const opts = result?.options || [];
+  const cheapest = opts[0];
+  const fastest = [...opts].filter((o) => o.totalMins).sort((a, b) => a.totalMins - b.totalMins)[0];
+  const noDirect = !!result && !opts.some((o) => o.kind === "direct");
+  const chip = (bg, fg, border) => ({ background: bg, color: fg, border: `1px solid ${border}`, borderRadius: 5, padding: "2px 7px", fontSize: 10, letterSpacing: "0.12em", fontWeight: 700 });
+
+  function renderOption(o, i) {
+    const isSel = i === selected;
+    const stops = o.segments.length - 1;
+    return (
+      <div key={i} onClick={() => selectOption(i)} className="up"
+        style={{ background: PANEL, border: `1px solid ${isSel ? AMBER : DIM}`, boxShadow: isSel ? `0 0 0 1px ${AMBER}55` : "none", borderRadius: 12, padding: 14, cursor: "pointer", marginBottom: 12 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginBottom: 6 }}>
+              <span className="mono" style={o.kind === "direct" ? chip("#0e2b1c", GREEN, GREEN) : chip("#2a2210", AMBER, AMBER)}>
+                {o.kind === "direct" ? "NONSTOP" : `${stops} STOP${stops > 1 ? "S" : ""} · VIA ${o.layovers.map((l) => l.at).join(", ")}`}
+              </span>
+              {i === 0 && <span className="mono" style={chip("#0e2b1c", GREEN, GREEN)}>★ CHEAPEST</span>}
+              {fastest === o && opts.length > 1 && <span className="mono" style={chip("#0e2036", "#7fb6ff", "#7fb6ff")}>⚡ FASTEST</span>}
+              {o.ticket === "separate" && <span className="mono" style={chip("#33121a", "#fca5a5", RED)}>SEPARATE TICKETS</span>}
+            </div>
+            <div style={{ fontWeight: 800, fontSize: 15 }}>{o.airline}</div>
+            <div style={{ color: MUTE, fontSize: 12 }}>{o.platform ? `via ${o.platform}` : "platform not listed"}</div>
+          </div>
+          <div style={{ textAlign: "right" }}>
+            <div className="mono" style={{ fontWeight: 800, fontSize: 21, color: i === 0 ? GREEN : AMBER }}>{inr(o.price)}</div>
+            <div style={{ color: MUTE, fontSize: 12 }}>{o.totalDuration ? `${o.totalDuration} total` : "duration n/a"}{o.kind === "connecting" ? " · incl. layover" : ""}</div>
+          </div>
+        </div>
+
+        <div style={{ marginTop: 12, borderTop: `1px dashed ${DIM}`, paddingTop: 10 }}>
+          {o.segments.map((s, k) => {
+            const lay = o.layovers[k];
+            const lm = lay ? mins(lay.duration) : null;
+            const tight = lm != null && lm < (o.ticket === "separate" ? 240 : 75);
+            return (
+              <div key={k}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", padding: "6px 0" }}>
+                  <div style={{ minWidth: 84, textAlign: "right" }}>
+                    <div className="mono" style={{ fontWeight: 800, fontSize: 15 }}>{s.dep || "—"}</div>
+                    <div className="mono" style={{ color: AMBER, fontSize: 12 }}>{s.from}</div>
+                    <div style={{ color: MUTE, fontSize: 10 }}>{cityOf(s.from)}</div>
+                  </div>
+                  <div style={{ flex: "1 1 90px", minWidth: 90, textAlign: "center", color: MUTE, fontSize: 11 }}>
+                    <div style={{ borderTop: `1px solid ${DIM}`, position: "relative", margin: "8px 4px" }}>
+                      <span style={{ position: "absolute", left: "50%", top: -9, transform: "translateX(-50%)", background: PANEL, padding: "0 6px", color: AMBER }}>✈</span>
+                    </div>
+                    {s.duration || ""}
+                  </div>
+                  <div style={{ minWidth: 84 }}>
+                    <div className="mono" style={{ fontWeight: 800, fontSize: 15 }}>{s.arr || "—"}</div>
+                    <div className="mono" style={{ color: AMBER, fontSize: 12 }}>{s.to}</div>
+                    <div style={{ color: MUTE, fontSize: 10 }}>{cityOf(s.to)}</div>
+                  </div>
+                  <div style={{ flex: "1 1 130px", fontSize: 12 }}>
+                    <div style={{ fontWeight: 700 }}>{s.airline || "Airline n/a"}</div>
+                    <div className="mono" style={{ color: MUTE }}>{s.flight || "flight no. n/a"}</div>
+                  </div>
+                </div>
+                {lay && (
+                  <div style={{ margin: "2px 0 2px 94px", padding: "6px 10px", borderLeft: `3px solid ${tight ? RED : "#7fb6ff"}`, background: "#0a1428", borderRadius: 6, fontSize: 12, color: tight ? "#fca5a5" : "#b9d4ff" }}>
+                    ⏱ {lay.duration ? `${lay.duration} layover` : "Layover"} in {cityOf(lay.at)} ({lay.at}){tight ? (o.ticket === "separate" ? " — risky on separate tickets, leave 4h+" : " — tight connection") : ""}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {o.note && <div style={{ marginTop: 8, color: "#ffd28a", fontSize: 12 }}>💡 {o.note}</div>}
+      </div>
+    );
+  }
 
   return (
     <div style={{ height: "100vh", display: "flex", flexDirection: "column", background: INK, color: BONE, fontFamily: "'Inter','Segoe UI',sans-serif", overflow: "hidden" }}>
       <style>{`.mono{font-family:'IBM Plex Mono',monospace} input::placeholder{color:#5d6b85}
         @keyframes up{from{opacity:0;transform:translateY(8px)}to{opacity:1}} .up{animation:up .35s ease both}
+        @keyframes pulse{0%,100%{opacity:.45}50%{opacity:1}}
         *{box-sizing:border-box}`}</style>
 
       <div style={{ padding: "14px 18px", borderBottom: `1px solid ${DIM}`, display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center", flexShrink: 0 }}>
@@ -436,26 +569,33 @@ export default function GlobeFlightFinder() {
         </div>
       </div>
 
-      <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
-        <div ref={mountRef} style={{ flex: "1 1 60%", position: "relative", cursor: "grab", minWidth: 0, touchAction: "none" }}>
+      {/* everything below the search bar scrolls: globe first, results underneath */}
+      <div style={{ flex: 1, overflowY: "auto", minHeight: 0 }}>
+        <div ref={mountRef} style={{ width: "100%", height: "clamp(300px, 48vh, 520px)", position: "relative", cursor: "grab", touchAction: "none" }}>
           {loading && (
             <div className="mono" style={{ position: "absolute", top: 12, left: 14, color: AMBER, fontSize: 12, letterSpacing: "0.12em", zIndex: 2 }}>
               ▮▮ {LOADING_LINES[loadLine]}
             </div>
           )}
           <div className="mono" style={{ position: "absolute", bottom: 8, left: 14, color: "#41557d", fontSize: 9, letterSpacing: "0.1em", zIndex: 2 }}>
-            DRAG TO ORBIT — SWING LEFT/RIGHT TO FIND THE SUN & MOON · GOLD = YOUR ROUTE
+            DRAG TO ORBIT · GOLD = YOUR ROUTE · BLUE DOT = LAYOVER
           </div>
         </div>
 
-        <div style={{ flex: "0 1 340px", minWidth: 280, borderLeft: `1px solid ${DIM}`, padding: 16, overflowY: "auto" }}>
+        <div ref={resultsRef} style={{ maxWidth: 1000, margin: "0 auto", padding: "18px 16px 40px", scrollMarginTop: 8 }}>
           {error && <div style={{ background: "#33121a", border: `1px solid ${RED}`, color: "#fecaca", borderRadius: 9, padding: 12, fontSize: 13 }}>{error}</div>}
 
-          {!result && !error && (
+          {loading && (
+            <div className="mono" style={{ color: AMBER, fontSize: 13, letterSpacing: "0.1em", animation: "pulse 1.2s ease infinite", padding: "10px 0" }}>
+              ▮▮ {LOADING_LINES[loadLine]} (can take up to a minute)
+            </div>
+          )}
+
+          {!result && !error && !loading && (
             <div style={{ color: MUTE, fontSize: 13, lineHeight: 1.7 }}>
-              Give a command. The AI searches real platforms for the cheapest fare across every airport with an IATA code, checks live route weather, and draws the gold path over real continents — green origin, pulsing destination, white dot flying.
-              <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 8 }}>
-                {["Indore to Hong Kong cheapest", "Goa to Bangkok next month", "Srinagar to Dubai under ₹20,000", "Bhopal to Singapore in July"].map((ex) => (
+              Give a command. The AI searches real platforms for fares, shows nonstop flights first, and falls back to connecting itineraries (with layovers) when there is no direct flight. Results appear here, and the route is drawn on the globe above.
+              <div style={{ marginTop: 14, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 8 }}>
+                {["Indore to Hong Kong cheapest", "IDR to Delhi and then Delhi to HKG", "Goa to Bangkok next month", "Bhopal to Singapore in July"].map((ex) => (
                   <button key={ex} onClick={() => { setCmd(ex); runSearch(ex); }}
                     style={{ textAlign: "left", background: PANEL, border: `1px solid ${DIM}`, color: BONE, borderRadius: 8, padding: "9px 12px", fontSize: 12, cursor: "pointer" }}>
                     ✈ {ex}
@@ -467,46 +607,62 @@ export default function GlobeFlightFinder() {
 
           {result && (
             <div className="up">
-              <div className="mono" style={{ color: MUTE, fontSize: 10, letterSpacing: "0.25em" }}>ROUTE</div>
-              <div style={{ fontWeight: 800, fontSize: 17, margin: "4px 0 2px" }}>
-                {ALL_AIRPORTS[result.from].name} <span style={{ color: AMBER }}>→</span> {ALL_AIRPORTS[result.to].name}
+              <div className="mono" style={{ color: MUTE, fontSize: 10, letterSpacing: "0.25em" }}>RESULTS</div>
+              <div style={{ fontWeight: 800, fontSize: 20, margin: "4px 0 2px" }}>
+                {cityOf(result.from)} <span className="mono" style={{ color: MUTE, fontSize: 13 }}>({result.from})</span> <span style={{ color: AMBER }}>→</span> {cityOf(result.to)} <span className="mono" style={{ color: MUTE, fontSize: 13 }}>({result.to})</span>
               </div>
-              <div style={{ color: MUTE, fontSize: 12 }}>{result.date}</div>
-
-              {cheapest && (
-                <div style={{ marginTop: 12, background: "#0e2b1c", border: `1px solid ${GREEN}`, borderRadius: 10, padding: 13 }}>
-                  <div className="mono" style={{ color: GREEN, fontSize: 10, letterSpacing: "0.25em" }}>CHEAPEST</div>
-                  <div className="mono" style={{ color: GREEN, fontSize: 23, fontWeight: 800, margin: "3px 0" }}>{inr(cheapest.price_inr)}</div>
-                  <div style={{ fontSize: 13 }}>{cheapest.airline} · {cheapest.stops} · {cheapest.duration}</div>
-                  <div style={{ color: MUTE, fontSize: 12 }}>via {cheapest.platform}</div>
-                </div>
-              )}
-
-              {result.weather && (
-                <div style={{ marginTop: 12, background: PANEL, border: `1px solid ${DIM}`, borderRadius: 10, padding: 13, fontSize: 13 }}>
-                  <div className="mono" style={{ color: "#7fb6ff", fontSize: 10, letterSpacing: "0.25em", marginBottom: 6 }}>ROUTE WEATHER</div>
-                  <div>🛫 {ALL_AIRPORTS[result.from].name}: {result.weather.from}</div>
-                  <div style={{ marginTop: 3 }}>🛬 {ALL_AIRPORTS[result.to].name}: {result.weather.to}</div>
-                  <div style={{ marginTop: 6, color: "#ffd28a" }}>⚠ {result.weather.enroute}</div>
-                </div>
-              )}
-
-              <div style={{ marginTop: 12, padding: "9px 12px", borderLeft: `3px solid ${AMBER}`, background: PANEL, borderRadius: 7, fontSize: 13 }}>
-                {result.insight}
+              <div style={{ color: MUTE, fontSize: 12 }}>
+                {result.date || "Date not given — showing the latest fares found"}
+                {result.via.length > 0 && <> · you asked to stop in {result.via.map((c) => `${cityOf(c)} (${c})`).join(", ")}</>}
               </div>
 
-              <div className="mono" style={{ color: AMBER, fontSize: 10, letterSpacing: "0.25em", margin: "16px 0 6px" }}>ALL FARES</div>
-              {result.flights.map((f, i) => (
-                <div key={i} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 2px", borderBottom: `1px solid ${DIM}`, fontSize: 13 }}>
-                  <div>
-                    <div style={{ fontWeight: 700 }}>{f.airline}{i === 0 && <span className="mono" style={{ color: GREEN, fontSize: 9, marginLeft: 6 }}>★BEST</span>}</div>
-                    <div style={{ color: MUTE, fontSize: 11 }}>{f.stops} · {f.duration} · {f.platform}</div>
+              <div style={{ marginTop: 12, padding: "10px 13px", borderRadius: 9, fontSize: 13,
+                background: noDirect ? "#2a2210" : "#0e2b1c", border: `1px solid ${noDirect ? AMBER : GREEN}`, color: noDirect ? "#ffe0a3" : "#bbf7d0" }}>
+                {noDirect
+                  ? `✈ No nonstop flight found on this route — showing ${opts.length} connecting option${opts.length > 1 ? "s" : ""} instead.`
+                  : `✓ Nonstop flight available. ${opts.some((o) => o.kind === "connecting") ? "Connecting options are listed too." : ""}`}
+              </div>
+
+              <div style={{ marginTop: 12, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 10 }}>
+                {cheapest && (
+                  <div style={{ background: "#0e2b1c", border: `1px solid ${GREEN}`, borderRadius: 10, padding: 13 }}>
+                    <div className="mono" style={{ color: GREEN, fontSize: 10, letterSpacing: "0.25em" }}>CHEAPEST</div>
+                    <div className="mono" style={{ color: GREEN, fontSize: 23, fontWeight: 800, margin: "3px 0" }}>{inr(cheapest.price)}</div>
+                    <div style={{ fontSize: 13 }}>{cheapest.airline}</div>
+                    <div style={{ color: MUTE, fontSize: 12 }}>{cheapest.kind === "direct" ? "Nonstop" : `${cheapest.segments.length - 1} stop`}{cheapest.totalDuration ? ` · ${cheapest.totalDuration}` : ""}</div>
                   </div>
-                  <div className="mono" style={{ fontWeight: 800, color: i === 0 ? GREEN : AMBER }}>{inr(f.price_inr)}</div>
+                )}
+                {fastest && fastest !== cheapest && (
+                  <div style={{ background: "#0e2036", border: "1px solid #7fb6ff", borderRadius: 10, padding: 13 }}>
+                    <div className="mono" style={{ color: "#7fb6ff", fontSize: 10, letterSpacing: "0.25em" }}>FASTEST</div>
+                    <div className="mono" style={{ color: "#7fb6ff", fontSize: 23, fontWeight: 800, margin: "3px 0" }}>{fastest.totalDuration}</div>
+                    <div style={{ fontSize: 13 }}>{fastest.airline}</div>
+                    <div style={{ color: MUTE, fontSize: 12 }}>{inr(fastest.price)} · {fastest.kind === "direct" ? "Nonstop" : `${fastest.segments.length - 1} stop`}</div>
+                  </div>
+                )}
+                {result.weather && (
+                  <div style={{ background: PANEL, border: `1px solid ${DIM}`, borderRadius: 10, padding: 13, fontSize: 13 }}>
+                    <div className="mono" style={{ color: "#7fb6ff", fontSize: 10, letterSpacing: "0.25em", marginBottom: 6 }}>ROUTE WEATHER</div>
+                    <div>🛫 {cityOf(result.from)}: {result.weather.from || "n/a"}</div>
+                    <div style={{ marginTop: 3 }}>🛬 {cityOf(result.to)}: {result.weather.to || "n/a"}</div>
+                    {result.weather.enroute && <div style={{ marginTop: 6, color: "#ffd28a" }}>⚠ {result.weather.enroute}</div>}
+                  </div>
+                )}
+              </div>
+
+              {result.insight && (
+                <div style={{ marginTop: 12, padding: "9px 12px", borderLeft: `3px solid ${AMBER}`, background: PANEL, borderRadius: 7, fontSize: 13 }}>
+                  {result.insight}
                 </div>
-              ))}
+              )}
+
+              <div className="mono" style={{ color: AMBER, fontSize: 10, letterSpacing: "0.25em", margin: "18px 0 8px" }}>
+                ALL OPTIONS ({opts.length}) · TAP ONE TO SHOW IT ON THE GLOBE
+              </div>
+              {opts.map(renderOption)}
+
               <div style={{ color: MUTE, fontSize: 11, marginTop: 10 }}>
-                Fares & weather are AI-read web-search results and can be wrong — verify on the airline site before booking. Blue arcs = simulated traffic on real routes.
+                Fares, times & weather are AI-read web-search results and can be wrong — verify on the airline site before booking. Blue arcs on the globe = simulated traffic on real routes.
               </div>
             </div>
           )}
