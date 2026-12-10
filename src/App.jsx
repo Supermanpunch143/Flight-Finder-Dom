@@ -220,7 +220,21 @@ function normalizeResult(raw) {
     offers.sort((a, b) => a.price - b.price);
     let airlines = [...new Set(segments.flatMap((s) => splitAirlines(s.airline)))];
     if (!airlines.length && o.airline) airlines = [...new Set(splitAirlines(o.airline))];
+    // whole journey for the globe + live strip: outbound legs, then the way home (or the mirror of the outbound if the return was not found)
+    const retUse = !round ? [] : retSegs.length ? retSegs
+      : segments.slice().reverse().map((s) => ({ from: s.to, to: s.from, airline: s.airline, flight: null, dep: null, arr: null, duration: s.duration }));
+    const flightSegs = [...segments];
+    retUse.forEach((s) => {
+      const last = flightSegs[flightSegs.length - 1].to;
+      if (s.from !== last) flightSegs.push({ from: last, to: s.from, airline: null, flight: null, dep: null, arr: null, duration: null });
+      flightSegs.push(s);
+    });
+    const flightLays = flightSegs.slice(0, -1).map((s, i) => {
+      if (round && i === segments.length - 1) return { at: s.to, duration: null, turn: true };
+      return i < segments.length - 1 ? layovers[i] : { at: s.to, duration: retLayovers[i - segments.length]?.duration || null };
+    });
     return {
+      flightSegs, flightLays, pathCodes: [flightSegs[0].from, ...flightSegs.map((s) => s.to)], retAssumed: round && !retSegs.length,
       kind: segments.length > 1 ? "connecting" : "direct",
       airline: o.airline || airlines.join(" + ") || "—",
       airlines,
@@ -444,6 +458,12 @@ export default function GlobeFlightFinder() {
   const [fReg, setFReg] = useState([]);         // booking-site regions (empty = all)
   const [sort, setSort] = useState("price");    // price | time | best
   const [showF, setShowF] = useState(true);
+  // cheapest-days calendar (bottom of the results)
+  const [calMonth, setCalMonth] = useState("");   // YYYY-MM
+  const [cal, setCal] = useState(null);
+  const [calLoading, setCalLoading] = useState(false);
+  const [calErr, setCalErr] = useState(null);
+  const [calSel, setCalSel] = useState(null);     // YYYY-MM-DD
   const lastCmd = useRef("");
   const lastAimed = useRef(-1);
   const hasResult = !!result;
@@ -673,7 +693,7 @@ export default function GlobeFlightFinder() {
     const { world, routeGroup, aimOrbit, setFill, labelSprite, motion } = S;
     if (!routeGroup || !sel) return;
     clearRoute();
-    const path = sel.codes.filter((c) => ALL_AIRPORTS[c]);
+    const path = sel.pathCodes.filter((c) => ALL_AIRPORTS[c]);
     if (path.length < 2) return;
     const legKey = (a, b) => `${a}>${b}`;
     const used = new Set(path.slice(0, -1).map((c, i) => legKey(c, path[i + 1])));
@@ -707,13 +727,14 @@ export default function GlobeFlightFinder() {
     const legs = [];
     for (let i = 0; i < path.length - 1; i++) {
       const A = ALL_AIRPORTS[path[i]], B = ALL_AIRPORTS[path[i + 1]];
-      const pts = arcPoints(A, B, 0.26, 128);
+      const isRet = i >= sel.segments.length;               // legs of the way home fly a higher arc, in light blue
+      const pts = arcPoints(A, B, isRet ? 0.36 : 0.26, 128);
       const ang = llToVec(A.lat, A.lon).angleTo(llToVec(B.lat, B.lon));
       routeGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
-        new THREE.LineBasicMaterial({ color: 0xf5b43c, transparent: true, opacity: 0.55 })));
+        new THREE.LineBasicMaterial({ color: isRet ? 0x7fd6ff : 0xf5b43c, transparent: true, opacity: 0.55 })));
       const curve = new THREE.CatmullRomCurve3(pts);
       const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, SEG, 0.0034, RAD, false),
-        new THREE.MeshBasicMaterial({ color: 0xffd37a }));
+        new THREE.MeshBasicMaterial({ color: isRet ? 0xa5e4ff : 0xffd37a }));
       tube.geometry.setDrawRange(0, 0);
       routeGroup.add(tube);
       legs.push({ curve, tube, seg: SEG, rad: RAD, dur: Math.max(2.4, Math.min(6.5, 1.8 + ang * 3.6)) });
@@ -725,7 +746,7 @@ export default function GlobeFlightFinder() {
       routeGroup.add(m); return m;
     };
     const stops = path.map((c, i) => (i === 0 ? mk(c, 0x4ade80, 0.015) : i === path.length - 1 ? mk(c, 0xf5b43c) : mk(c, 0x7fb6ff, 0.016)));
-    path.forEach((code) => {
+    [...new Set(path)].forEach((code) => {
       const ap = ALL_AIRPORTS[code];
       const spr = labelSprite(code, "#ffe9b0", 1);
       spr.position.copy(llToVec(ap.lat, ap.lon, R + 0.06));
@@ -798,6 +819,139 @@ export default function GlobeFlightFinder() {
     if (result && lastCmd.current && !loading) runSearch(lastCmd.current, v); // fares differ by class → search again
   }
 
+  // ───────── cheapest days of the month ─────────
+  useEffect(() => {
+    if (!result) return;
+    const d = result.dateObj || fallbackDate();
+    setCalMonth(`${d.y}-${p2(d.m)}`); setCal(null); setCalErr(null); setCalSel(null);
+  }, [result]);
+
+  const addDays = (o, n) => { const t = new Date(Date.UTC(o.y, o.m - 1, o.d + n)); return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() }; };
+  const objISO = (o) => `${o.y}-${p2(o.m)}-${p2(o.d)}`;
+  const stayDays = result?.round && result.dateObj && result.retObj
+    ? Math.max(1, Math.round((Date.UTC(result.retObj.y, result.retObj.m - 1, result.retObj.d) - Date.UTC(result.dateObj.y, result.dateObj.m - 1, result.dateObj.d)) / 864e5)) : 7;
+
+  async function runCalendar() {
+    if (!result || !calMonth || calLoading) return;
+    setCalLoading(true); setCalErr(null); setCal(null); setCalSel(null);
+    try {
+      const res = await fetch("/api/calendar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ from: result.from, to: result.to, month: calMonth, cabin: result.cabin, trip: result.round ? "round" : "oneway", stay: stayDays, adults: result.adults }),
+      });
+      let data = null;
+      try { data = await res.json(); } catch { /* non-JSON (e.g. platform timeout page) */ }
+      if (!res.ok || !data?.result) throw new Error(data?.error || (res.status === 504 ? "Search timed out" : `Server error ${res.status}`));
+      const days = (Array.isArray(data.result.days) ? data.result.days : [])
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d.date)) && String(d.date).startsWith(calMonth + "-") && Number(d.price_inr) > 0)
+        .map((d) => ({ date: d.date, price: Math.round(Number(d.price_inr)), platform: String(d.platform || "Unknown site"), url: safeUrl(d.url) }));
+      if (!days.length) throw new Error("No day-by-day fares were found for that month");
+      setCal({ month: calMonth, days, insight: data.result.insight || null });
+      setCalSel([...days].sort((a, b) => a.price - b.price)[0].date);
+    } catch (e) {
+      console.error(e);
+      setCalErr(String(e.message).replace(/[.\s]+$/, ""));
+    } finally { setCalLoading(false); }
+  }
+
+  function renderCalendar() {
+    const [cy, cm] = (calMonth || todayISO().slice(0, 7)).split("-").map(Number);
+    const cur = cal && cal.month === calMonth ? cal : null;
+    const byDay = new Map((cur?.days || []).map((d) => [d.date, d]));
+    const prices = (cur?.days || []).map((d) => d.price);
+    const lo = prices.length ? Math.min(...prices) : 0, hi = prices.length ? Math.max(...prices) : 0;
+    const tier = (p) => (hi === lo || p <= lo + (hi - lo) * 0.34 ? GREEN : p <= lo + (hi - lo) * 0.67 ? AMBER : RED);
+    const lead = new Date(Date.UTC(cy, cm - 1, 1)).getUTCDay();
+    const dim = new Date(Date.UTC(cy, cm, 0)).getUTCDate();
+    const today = todayISO();
+    const short = (p) => (p >= 100000 ? `${(p / 100000).toFixed(1)}L` : `${(p / 1000).toFixed(1)}k`);
+    const cheapestFive = cur ? [...cur.days].sort((a, b) => a.price - b.price || a.date.localeCompare(b.date)).slice(0, 5) : [];
+    const sd = cur && calSel ? byDay.get(calSel) : null;
+    const sdObj = sd ? parseDate(sd.date) : null;
+    const sdRet = sdObj && result.round ? addDays(sdObj, stayDays) : null;
+    const dayName = (iso) => new Date(iso + "T00:00:00Z").toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+    const site = sd ? (siteFor(sd.platform) || SITES.find((x) => x.id === "gflights")) : null;
+    const openHref = sd ? (sd.url || site.link(siteArgs(result.from, result.to, sdObj, result.cabin, sdRet, result.adults))) : null;
+    return (
+      <div style={{ marginTop: 14, background: PANEL, border: `1px solid ${DIM}`, borderRadius: 12, padding: 12 }}>
+        <div className="mono" style={{ color: AMBER, fontSize: 10, letterSpacing: "0.25em", marginBottom: 4 }}>CHEAPEST DAYS TO FLY · {result.from} → {result.to}</div>
+        <div style={{ color: MUTE, fontSize: 11, marginBottom: 10 }}>
+          Lowest fare found for each day of the month, with the site that showed it · {result.round ? `round trip, about ${stayDays} days away` : "one way"} · per adult · {CABIN_LABEL[result.cabin]}. Only days a site actually showed are filled in.
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
+          <input type="month" value={calMonth} min={todayISO().slice(0, 7)} onChange={(e) => { setCalMonth(e.target.value); setCalErr(null); setCalSel(null); }}
+            style={{ background: "#0a1428", border: `1px solid ${DIM}`, color: BONE, borderRadius: 8, padding: "6px 9px", fontSize: 13, colorScheme: "dark" }} />
+          <button onClick={runCalendar} disabled={calLoading || !calMonth}
+            style={{ background: calLoading ? "#8a6a2a" : AMBER, color: INK, fontWeight: 800, border: "none", borderRadius: 8, padding: "7px 14px", fontSize: 13, cursor: calLoading ? "wait" : "pointer" }}>
+            {calLoading ? "Searching fare calendars…" : cur ? "Search again" : "Find cheapest days"}
+          </button>
+          <span style={{ color: MUTE, fontSize: 11 }}>{calLoading ? "can take up to a minute" : "one extra search (about 5 web searches)"}</span>
+        </div>
+        {calErr && <div style={{ background: "#33121a", border: `1px solid ${RED}`, color: "#fecaca", borderRadius: 9, padding: "9px 12px", fontSize: 13, marginBottom: 10 }}>Couldn't get the calendar: {calErr}.</div>}
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 4, maxWidth: 560 }}>
+          {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((w) => <div key={w} className="mono" style={{ textAlign: "center", color: MUTE, fontSize: 9, letterSpacing: "0.1em" }}>{w.toUpperCase()}</div>)}
+          {Array.from({ length: lead }).map((_, i) => <div key={"b" + i} />)}
+          {Array.from({ length: dim }).map((_, i) => {
+            const day = i + 1, iso = `${calMonth}-${p2(day)}`;
+            const d = byDay.get(iso);
+            const past = iso < today;
+            const isSel = calSel === iso && !!d;
+            const col = d ? tier(d.price) : DIM;
+            return (
+              <button key={iso} disabled={!d} onClick={() => setCalSel(iso)} title={d ? `${dayName(iso)} · ${inr(d.price)} · ${d.platform}` : past ? "Past date" : "No fare found for this day"}
+                style={{ background: isSel ? "#2a2210" : "#0a1428", border: `1px solid ${isSel ? AMBER : d ? col : DIM}`, borderRadius: 8, padding: "5px 2px", minHeight: 48, cursor: d ? "pointer" : "default", color: BONE, opacity: past ? 0.35 : d ? 1 : 0.55, display: "grid", gap: 1, textAlign: "center" }}>
+                <span style={{ fontSize: 12, fontWeight: 700 }}>{day}</span>
+                <span className="mono" style={{ fontSize: 10, color: d ? col : MUTE, fontWeight: 700 }}>{d ? `${d.price === lo ? "★" : ""}₹${short(d.price)}` : "—"}</span>
+              </button>
+            );
+          })}
+        </div>
+        {cur && (
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 8, fontSize: 11, color: MUTE }}>
+            <span><span style={{ color: GREEN }}>■</span> cheapest third</span><span><span style={{ color: AMBER }}>■</span> middle</span><span><span style={{ color: RED }}>■</span> dearest third</span><span>{cur.days.length} day{cur.days.length > 1 ? "s" : ""} with a fare · grey = no fare seen</span>
+          </div>
+        )}
+
+        {cheapestFive.length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <div className="mono" style={{ color: MUTE, fontSize: 9, letterSpacing: "0.2em", marginBottom: 6 }}>5 CHEAPEST DAYS · TAP ONE</div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {cheapestFive.map((d, k) => (
+                <button key={d.date} onClick={() => setCalSel(d.date)} className="chip"
+                  style={{ background: calSel === d.date ? "#2a2210" : k === 0 ? "#0e2b1c" : "#0a1428", border: `1px solid ${calSel === d.date ? AMBER : k === 0 ? GREEN : DIM}`, color: BONE, borderRadius: 8, padding: "5px 9px", fontSize: 12, cursor: "pointer", display: "flex", gap: 6, alignItems: "baseline" }}>
+                  <span>{dayName(d.date).replace(/ \d{4}$/, "")}</span>
+                  <span className="mono" style={{ color: k === 0 ? GREEN : AMBER, fontWeight: 700 }}>{inr(d.price)}</span>
+                  <span style={{ color: MUTE, fontSize: 11 }}>{d.platform}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {sd && (
+          <div className="up" style={{ marginTop: 12, background: "#0e2036", border: "1px solid #7fb6ff", borderRadius: 10, padding: 13 }}>
+            <div className="mono" style={{ color: "#7fb6ff", fontSize: 10, letterSpacing: "0.25em" }}>{dayName(sd.date).toUpperCase()}{sdRet ? ` → RETURN ${fmtD(sdRet).toUpperCase()}` : ""}</div>
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "baseline", margin: "4px 0" }}>
+              <span className="mono" style={{ color: sd.price === lo ? GREEN : AMBER, fontSize: 23, fontWeight: 800 }}>{inr(sd.price)}</span>
+              <span style={{ color: MUTE, fontSize: 12 }}>per adult{result.adults > 1 ? ` · ${inr(sd.price * result.adults)} for ${result.adults}` : ""} · {result.round ? "round trip" : "one way"}</span>
+            </div>
+            <div style={{ fontSize: 14 }}>Cheapest on <b style={{ color: AMBER }}>{sd.platform}</b>{sd.price === lo ? " · lowest day this month" : ""}</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+              <a href={openHref} target="_blank" rel="noopener noreferrer" className="chip"
+                style={{ textDecoration: "none", color: INK, background: AMBER, borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 800 }}>Open {sd.platform} for this day ↗</a>
+              <button onClick={() => { setDepartDate(sd.date); if (sdRet) setReturnDate(objISO(sdRet)); if (resultsRef.current) resultsRef.current.scrollTo({ top: 0, behavior: "smooth" }); }}
+                style={{ ...pill(false), padding: "7px 12px", fontSize: 13 }}>Use this date in the search above</button>
+            </div>
+            <div style={{ color: MUTE, fontSize: 11, marginTop: 8 }}>Calendar fares are the lowest a site showed for that day and are not always bookable; the site's own search page is the final price.</div>
+          </div>
+        )}
+        {cur?.insight && <div style={{ marginTop: 10, padding: "8px 11px", borderLeft: `3px solid ${AMBER}`, background: "#0a1428", borderRadius: 7, fontSize: 13 }}>{cur.insight}</div>}
+      </div>
+    );
+  }
+
   // ───────── filtering / sorting ─────────
   const opts = result?.options || [];
   const regionActive = fReg.length > 0;
@@ -831,7 +985,7 @@ export default function GlobeFlightFinder() {
   const cheapest = visible.length ? [...visible].sort((a, b) => shownPrice(a) - shownPrice(b))[0] : null;
   const fastest = [...visible].filter((o) => o.totalMins).sort((a, b) => a.totalMins - b.totalMins)[0];
   const noDirect = !!result && !opts.some((o) => o.kind === "direct");
-  const activeLeg = sel ? sel.segments[Math.min(live.leg, sel.segments.length - 1)] : null;
+  const activeLeg = sel ? sel.flightSegs[Math.min(live.leg, sel.flightSegs.length - 1)] : null;
 
   const chip = (bg, fg, border) => ({ background: bg, color: fg, border: `1px solid ${border}`, borderRadius: 5, padding: "2px 7px", fontSize: 10, letterSpacing: "0.12em", fontWeight: 700 });
 
@@ -942,6 +1096,83 @@ export default function GlobeFlightFinder() {
   const SLIDE = "cubic-bezier(.22,.8,.2,1)";
   const EXAMPLES = ["Indore to Hong Kong cheapest", "IDR to Delhi and then Delhi to HKG", "Goa to Bangkok next month", "Bhopal to Singapore in July"];
 
+  const toolbar = (
+      <div style={{ flexShrink: 0, background: "#070c18", borderTop: `1px solid ${DIM}`, borderBottom: hasResult ? `1px solid ${DIM}` : "none", padding: "10px 14px calc(10px + env(safe-area-inset-bottom, 0px))" }}>
+        <div style={{ maxWidth: 1000, margin: "0 auto" }}>
+          {error && (
+            <div style={{ background: "#33121a", border: `1px solid ${RED}`, color: "#fecaca", borderRadius: 9, padding: "9px 12px", fontSize: 13, marginBottom: 10 }}>{error}</div>
+          )}
+          {!hasResult && !loading && (
+            <div className="chips" style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 10 }}>
+              {EXAMPLES.map((ex) => (
+                <button key={ex} className="chip" onClick={() => { setCmd(ex); runSearch(ex); }}
+                  style={{ flex: "none", whiteSpace: "nowrap", background: PANEL, border: `1px solid ${DIM}`, color: BONE, borderRadius: 999, padding: "7px 13px", fontSize: 12, cursor: "pointer" }}>
+                  ✈ {ex}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="chips" style={{ display: "flex", gap: 6, alignItems: "center", overflowX: "auto", paddingBottom: 8 }}>
+            <select value={cabin} onChange={(e) => changeCabin(e.target.value)} disabled={loading} aria-label="Class" style={{ ...SEL, flex: "none", padding: "5px 8px", fontSize: 12 }}>
+              {CABINS.map(([k, n]) => <option key={k} value={k}>{n}</option>)}
+            </select>
+            <span className="mono" style={{ flex: "none", color: "#5d6b85", fontSize: 9, letterSpacing: "0.15em", marginLeft: 4 }}>SEARCH SITES IN</span>
+            {Object.entries(REGIONS).map(([r, n]) => {
+              const on = scope.includes(r);
+              return (
+                <button key={r} onClick={() => setScope(on ? (scope.length > 1 ? scope.filter((x) => x !== r) : scope) : [...scope, r])}
+                  style={{ ...pill(on), flex: "none", whiteSpace: "nowrap", padding: "4px 10px", borderColor: on ? REGION_COL[r] : DIM, color: on ? REGION_COL[r] : MUTE }}>
+                  {on ? "✓ " : ""}{n}
+                </button>
+              );
+            })}
+          </div>
+          <div className="chips" style={{ display: "flex", gap: 6, alignItems: "center", overflowX: "auto", paddingBottom: 8 }}>
+            {[["oneway", "One way"], ["round", "Round trip"]].map(([k, n]) => (
+              <button key={k} onClick={() => setTrip(k)} style={{ ...pill(trip === k), flex: "none", whiteSpace: "nowrap", padding: "4px 10px" }}>{n}</button>
+            ))}
+            <label style={{ flex: "none", display: "flex", alignItems: "center", gap: 4, color: MUTE, fontSize: 11 }}>Depart
+              <input type="date" value={departDate} min={todayISO()} onChange={(e) => { setDepartDate(e.target.value); if (returnDate && e.target.value > returnDate) setReturnDate(""); }} style={{ background: PANEL, border: `1px solid ${DIM}`, color: BONE, borderRadius: 8, padding: "4px 7px", fontSize: 12, colorScheme: "dark" }} />
+            </label>
+            {trip === "round" && (
+              <label style={{ flex: "none", display: "flex", alignItems: "center", gap: 4, color: MUTE, fontSize: 11 }}>Return
+                <input type="date" value={returnDate} min={departDate || todayISO()} onChange={(e) => setReturnDate(e.target.value)} style={{ background: PANEL, border: `1px solid ${DIM}`, color: BONE, borderRadius: 8, padding: "4px 7px", fontSize: 12, colorScheme: "dark" }} />
+              </label>
+            )}
+            <span style={{ flex: "none", display: "flex", alignItems: "center", gap: 6, color: MUTE, fontSize: 11 }}>Adults
+              <button onClick={() => setAdults(Math.max(1, adults - 1))} aria-label="Fewer adults" style={{ ...pill(false), padding: "2px 9px" }}>−</button>
+              <span className="mono" style={{ color: BONE, minWidth: 14, textAlign: "center" }}>{adults}</span>
+              <button onClick={() => setAdults(Math.min(9, adults + 1))} aria-label="More adults" style={{ ...pill(false), padding: "2px 9px" }}>+</button>
+            </span>
+          </div>
+          <div className="chips" style={{ display: "flex", gap: 6, alignItems: "center", overflowX: "auto", paddingBottom: 8 }}>
+            <span className="mono" style={{ flex: "none", color: "#5d6b85", fontSize: 9, letterSpacing: "0.15em" }}>FIND FARES ON</span>
+            {AIR_PREF.map((a) => {
+              const on = airPref.includes(a);
+              return (
+                <button key={a} onClick={() => setAirPref(on ? airPref.filter((x) => x !== a) : [...airPref, a])}
+                  style={{ ...pill(on), flex: "none", whiteSpace: "nowrap", padding: "4px 10px", color: on ? AMBER : MUTE }}>
+                  {on ? "✓ " : ""}{a}
+                </button>
+              );
+            })}
+            <span style={{ flex: "none", color: "#5d6b85", fontSize: 11 }}>{airPref.length ? "used on the next search" : "any airline"}</span>
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <input value={cmd} onChange={(e) => setCmd(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && runSearch()}
+              enterKeyHint="search"
+              placeholder='"cheapest Ahmedabad to Hong Kong in July"'
+              style={{ flex: 1, minWidth: 0, background: PANEL, border: `1px solid ${DIM}`, borderRadius: 9, padding: "11px 13px", color: BONE, fontSize: 16, outline: "none" }} />
+            <button onClick={() => runSearch()} disabled={loading}
+              style={{ background: loading ? "#8a6a2a" : AMBER, color: INK, fontWeight: 800, border: "none", borderRadius: 9, padding: "0 20px", fontSize: 15, cursor: loading ? "wait" : "pointer" }}>
+              {loading ? "…" : "Find"}
+            </button>
+          </div>
+        </div>
+      </div>
+  );
+
   return (
     <div className="app" style={{ display: "flex", flexDirection: "column", background: INK, color: BONE, fontFamily: "'Inter','Segoe UI',sans-serif", overflow: "hidden" }}>
       <style>{`.app{height:100vh;height:100dvh}
@@ -978,22 +1209,25 @@ export default function GlobeFlightFinder() {
               <div style={{ minWidth: 0 }}>
                 <span className="mono" style={{ fontWeight: 800 }}>{activeLeg.from} → {activeLeg.to}</span>
                 <span style={{ color: MUTE }}> · {[activeLeg.airline, activeLeg.flight, activeLeg.duration].filter(Boolean).join(" · ") || "details n/a"}</span>
-                {live.phase === "layover" && <span style={{ color: "#7fb6ff" }}> · layover in {cityOf(activeLeg.to)}{sel.layovers[live.leg]?.duration ? ` (${sel.layovers[live.leg].duration})` : ""}</span>}
+                {live.phase === "layover" && (sel.flightLays[live.leg]?.turn
+                  ? <span style={{ color: "#7fb6ff" }}> · reached {cityOf(activeLeg.to)} — now the flight home</span>
+                  : <span style={{ color: "#7fb6ff" }}> · layover in {cityOf(activeLeg.to)}{sel.flightLays[live.leg]?.duration ? ` (${sel.flightLays[live.leg].duration})` : ""}</span>)}
                 {live.phase === "arrived" && <span style={{ color: GREEN }}> · arrived</span>}
               </div>
-              {sel.segments.length > 1 && <span className="mono" style={{ color: MUTE }}>{Math.min(live.leg, sel.segments.length - 1) + 1}/{sel.segments.length}</span>}
+              {sel.flightSegs.length > 1 && <span className="mono" style={{ color: MUTE }}>{live.leg >= sel.segments.length ? "RETURN " : result.round ? "OUT " : ""}{Math.min(live.leg, sel.flightSegs.length - 1) + 1}/{sel.flightSegs.length}</span>}
               <button onClick={replay} title="Replay" style={{ background: "transparent", color: AMBER, border: `1px solid ${DIM}`, borderRadius: 6, cursor: "pointer", fontSize: 13, padding: "1px 7px" }}>↻</button>
             </div>
           </div>
         )}
         <div className="mono" style={{ position: "absolute", bottom: 6, left: 14, color: "#41557d", fontSize: 9, letterSpacing: "0.1em", pointerEvents: "none" }}>
-          DRAG TO ORBIT · GOLD = SELECTED · DIM BLUE = OTHER OPTIONS
+          DRAG TO ORBIT · GOLD = SELECTED{result?.round ? " · LIGHT BLUE = RETURN" : ""} · DIM BLUE = OTHER OPTIONS
         </div>
       </div>
 
       {/* RESULTS — grow in underneath the globe */}
       <div ref={resultsRef}
         style={{ flexGrow: hasResult ? 1.3 : 0, flexShrink: 1, flexBasis: 0, minHeight: 0, overflowY: hasResult ? "auto" : "hidden", borderTop: hasResult ? `1px solid ${DIM}` : "1px solid transparent", background: INK, transition: `flex-grow .8s ${SLIDE}` }}>
+        {hasResult && toolbar}
         {result && (
           <div className="up" style={{ maxWidth: 1000, margin: "0 auto", padding: "16px 16px 28px" }}>
             <div className="mono" style={{ color: MUTE, fontSize: 10, letterSpacing: "0.25em" }}>RESULTS · {CABIN_LABEL[result.cabin].toUpperCase()} · {result.round ? "ROUND TRIP" : "ONE WAY"} · {result.adults} ADULT{result.adults > 1 ? "S" : ""}</div>
@@ -1153,6 +1387,8 @@ export default function GlobeFlightFinder() {
               )}
             </div>
 
+            {renderCalendar()}
+
             <div style={{ color: MUTE, fontSize: 11, marginTop: 10 }}>
               Fares, times & weather are AI-read web-search results and can be wrong — verify on the airline or booking site before paying. Prices from other currencies are converted to INR at an approximate rate. Blue arcs on the globe = simulated traffic on real routes.
             </div>
@@ -1160,81 +1396,8 @@ export default function GlobeFlightFinder() {
         )}
       </div>
 
-      {/* SEARCH BAR — pinned to the bottom */}
-      <div style={{ flexShrink: 0, background: "#070c18", borderTop: `1px solid ${DIM}`, padding: "10px 14px calc(10px + env(safe-area-inset-bottom, 0px))" }}>
-        <div style={{ maxWidth: 1000, margin: "0 auto" }}>
-          {error && (
-            <div style={{ background: "#33121a", border: `1px solid ${RED}`, color: "#fecaca", borderRadius: 9, padding: "9px 12px", fontSize: 13, marginBottom: 10 }}>{error}</div>
-          )}
-          {!hasResult && !loading && (
-            <div className="chips" style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 10 }}>
-              {EXAMPLES.map((ex) => (
-                <button key={ex} className="chip" onClick={() => { setCmd(ex); runSearch(ex); }}
-                  style={{ flex: "none", whiteSpace: "nowrap", background: PANEL, border: `1px solid ${DIM}`, color: BONE, borderRadius: 999, padding: "7px 13px", fontSize: 12, cursor: "pointer" }}>
-                  ✈ {ex}
-                </button>
-              ))}
-            </div>
-          )}
-          <div className="chips" style={{ display: "flex", gap: 6, alignItems: "center", overflowX: "auto", paddingBottom: 8 }}>
-            <select value={cabin} onChange={(e) => changeCabin(e.target.value)} disabled={loading} aria-label="Class" style={{ ...SEL, flex: "none", padding: "5px 8px", fontSize: 12 }}>
-              {CABINS.map(([k, n]) => <option key={k} value={k}>{n}</option>)}
-            </select>
-            <span className="mono" style={{ flex: "none", color: "#5d6b85", fontSize: 9, letterSpacing: "0.15em", marginLeft: 4 }}>SEARCH SITES IN</span>
-            {Object.entries(REGIONS).map(([r, n]) => {
-              const on = scope.includes(r);
-              return (
-                <button key={r} onClick={() => setScope(on ? (scope.length > 1 ? scope.filter((x) => x !== r) : scope) : [...scope, r])}
-                  style={{ ...pill(on), flex: "none", whiteSpace: "nowrap", padding: "4px 10px", borderColor: on ? REGION_COL[r] : DIM, color: on ? REGION_COL[r] : MUTE }}>
-                  {on ? "✓ " : ""}{n}
-                </button>
-              );
-            })}
-          </div>
-          <div className="chips" style={{ display: "flex", gap: 6, alignItems: "center", overflowX: "auto", paddingBottom: 8 }}>
-            {[["oneway", "One way"], ["round", "Round trip"]].map(([k, n]) => (
-              <button key={k} onClick={() => setTrip(k)} style={{ ...pill(trip === k), flex: "none", whiteSpace: "nowrap", padding: "4px 10px" }}>{n}</button>
-            ))}
-            <label style={{ flex: "none", display: "flex", alignItems: "center", gap: 4, color: MUTE, fontSize: 11 }}>Depart
-              <input type="date" value={departDate} min={todayISO()} onChange={(e) => { setDepartDate(e.target.value); if (returnDate && e.target.value > returnDate) setReturnDate(""); }} style={{ background: PANEL, border: `1px solid ${DIM}`, color: BONE, borderRadius: 8, padding: "4px 7px", fontSize: 12, colorScheme: "dark" }} />
-            </label>
-            {trip === "round" && (
-              <label style={{ flex: "none", display: "flex", alignItems: "center", gap: 4, color: MUTE, fontSize: 11 }}>Return
-                <input type="date" value={returnDate} min={departDate || todayISO()} onChange={(e) => setReturnDate(e.target.value)} style={{ background: PANEL, border: `1px solid ${DIM}`, color: BONE, borderRadius: 8, padding: "4px 7px", fontSize: 12, colorScheme: "dark" }} />
-              </label>
-            )}
-            <span style={{ flex: "none", display: "flex", alignItems: "center", gap: 6, color: MUTE, fontSize: 11 }}>Adults
-              <button onClick={() => setAdults(Math.max(1, adults - 1))} aria-label="Fewer adults" style={{ ...pill(false), padding: "2px 9px" }}>−</button>
-              <span className="mono" style={{ color: BONE, minWidth: 14, textAlign: "center" }}>{adults}</span>
-              <button onClick={() => setAdults(Math.min(9, adults + 1))} aria-label="More adults" style={{ ...pill(false), padding: "2px 9px" }}>+</button>
-            </span>
-          </div>
-          <div className="chips" style={{ display: "flex", gap: 6, alignItems: "center", overflowX: "auto", paddingBottom: 8 }}>
-            <span className="mono" style={{ flex: "none", color: "#5d6b85", fontSize: 9, letterSpacing: "0.15em" }}>FIND FARES ON</span>
-            {AIR_PREF.map((a) => {
-              const on = airPref.includes(a);
-              return (
-                <button key={a} onClick={() => setAirPref(on ? airPref.filter((x) => x !== a) : [...airPref, a])}
-                  style={{ ...pill(on), flex: "none", whiteSpace: "nowrap", padding: "4px 10px", color: on ? AMBER : MUTE }}>
-                  {on ? "✓ " : ""}{a}
-                </button>
-              );
-            })}
-            <span style={{ flex: "none", color: "#5d6b85", fontSize: 11 }}>{airPref.length ? "used on the next search" : "any airline"}</span>
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <input value={cmd} onChange={(e) => setCmd(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && runSearch()}
-              enterKeyHint="search"
-              placeholder='"cheapest Ahmedabad to Hong Kong in July"'
-              style={{ flex: 1, minWidth: 0, background: PANEL, border: `1px solid ${DIM}`, borderRadius: 9, padding: "11px 13px", color: BONE, fontSize: 16, outline: "none" }} />
-            <button onClick={() => runSearch()} disabled={loading}
-              style={{ background: loading ? "#8a6a2a" : AMBER, color: INK, fontWeight: 800, border: "none", borderRadius: 9, padding: "0 20px", fontSize: 15, cursor: loading ? "wait" : "pointer" }}>
-              {loading ? "…" : "Find"}
-            </button>
-          </div>
-        </div>
-      </div>
+      {/* SEARCH BAR — pinned at the bottom until results arrive; then it moves into the scrolling results so it scrolls away */}
+      {!hasResult && toolbar}
     </div>
   );
 }
